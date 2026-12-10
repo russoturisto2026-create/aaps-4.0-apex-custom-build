@@ -1,0 +1,194 @@
+name: Build APK
+
+# Builds the app from this repository and puts the APK into the Releases of
+# the repository it runs in. Made for people who build in their own fork and
+# have no Android Studio. The steps for the user are in README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: 'App to build (aaps = the full app with the loop)'
+        required: true
+        default: 'aaps'
+        type: choice
+        options:
+          - aaps
+          - aapsclient
+          - aapsclient2
+          - pumpcontrol
+      wear:
+        description: 'Build the watch app too'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: 21
+          distribution: 'temurin'
+
+      - name: Get the signing key
+        env:
+          # Secrets come in as environment variables and are never pasted into
+          # the script text: bash would read a $, a quote or a backtick inside
+          # a password as code.
+          S_SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          S_KEYSTORE_SET: ${{ secrets.KEYSTORE_SET }}
+          S_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$RUNNER_TEMP/keystore.jks"
+          echo "KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          DELIM="AAPS_EOF_$(openssl rand -hex 16)"
+          # Hides the value in the log and hands it to the next steps.
+          emit() {
+            echo "::add-mask::$2"
+            printf '%s<<%s\n%s\n%s\n' "$1" "$DELIM" "$2" "$DELIM" >> "$GITHUB_ENV"
+          }
+          fail() { echo "::error::$1"; exit 1; }
+          ENC_OPTS=(-aes-256-cbc -pbkdf2 -iter 600000 -md sha256)
+
+          if [ -n "$S_KEYSTORE_SET" ]; then
+            echo "Using your own key from the secret KEYSTORE_SET."
+            DECODED=$(printf '%s' "$S_KEYSTORE_SET" | base64 -d)
+            printf '%s' "$DECODED" | cut -d'|' -f1 | base64 -d > "$KEYSTORE_FILE"
+            STORE_PASS=$(printf '%s' "$DECODED" | cut -d'|' -f2)
+            ALIAS=$(printf '%s' "$DECODED" | cut -d'|' -f3)
+            KEY_PASS=$(printf '%s' "$DECODED" | cut -d'|' -f4)
+          elif [ -n "$S_KEYSTORE_BASE64" ]; then
+            echo "Using your own key from the secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD."
+            printf '%s' "$S_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            STORE_PASS="$S_KEYSTORE_PASSWORD"
+            ALIAS="$S_KEY_ALIAS"
+            KEY_PASS="$S_KEY_PASSWORD"
+          else
+            [ -n "$S_SIGNING_PASSWORD" ] || fail "The secret SIGNING_PASSWORD is not set. Open Settings - Secrets and variables - Actions - New repository secret, name it SIGNING_PASSWORD and type a password of your own (12 characters or more). See README.md, step 2."
+            [ "${#S_SIGNING_PASSWORD}" -ge 12 ] || fail "The secret SIGNING_PASSWORD is too short. Make it 12 characters or longer."
+            # The key store gets a password made from the secret, with safe
+            # characters only. The file itself is kept encrypted by the secret.
+            STORE_PASS=$(printf '%s' "$S_SIGNING_PASSWORD" | sha256sum | cut -c1-32)
+            KEY_PASS="$STORE_PASS"
+            ALIAS="aaps"
+            REMOTE="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if git ls-remote --exit-code --heads "$REMOTE" signing-key > /dev/null 2>&1; then
+              echo "Found your signing key in the branch signing-key."
+              git fetch -q --depth 1 "$REMOTE" signing-key
+              git show FETCH_HEAD:keystore.jks.enc > "$RUNNER_TEMP/keystore.jks.enc"
+              openssl enc -d "${ENC_OPTS[@]}" -in "$RUNNER_TEMP/keystore.jks.enc" -out "$KEYSTORE_FILE" -pass env:S_SIGNING_PASSWORD 2> /dev/null \
+                || fail "SIGNING_PASSWORD does not open your signing key. It must be the same password as at your first build. Put the old password back into the secret."
+            else
+              echo "No signing key yet. Making a new one and saving it, encrypted, in the branch signing-key."
+              keytool -genkeypair -keystore "$KEYSTORE_FILE" -storetype PKCS12 \
+                -storepass "$STORE_PASS" -keypass "$KEY_PASS" -alias "$ALIAS" \
+                -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=AAPS self build"
+              KEYDIR="$RUNNER_TEMP/signing-key"
+              mkdir -p "$KEYDIR"
+              openssl enc "${ENC_OPTS[@]}" -salt -in "$KEYSTORE_FILE" -out "$KEYDIR/keystore.jks.enc" -pass env:S_SIGNING_PASSWORD
+              {
+                echo "# Your signing key"
+                echo
+                echo "keystore.jks.enc is the key that signs your APK files. It is encrypted with"
+                echo "the password from your secret SIGNING_PASSWORD."
+                echo
+                echo "Do not delete this branch and do not change the password. Without the same"
+                echo "key a new APK cannot be installed over the old app."
+              } > "$KEYDIR/README.md"
+              git -C "$KEYDIR" init -q -b signing-key
+              git -C "$KEYDIR" add .
+              git -C "$KEYDIR" -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -q -m "Signing key, encrypted"
+              git -C "$KEYDIR" push -q "$REMOTE" signing-key
+            fi
+          fi
+
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" -alias "$ALIAS" > /dev/null 2>&1 \
+            || fail "The signing key cannot be opened. Check the password and the alias in your secrets."
+          emit KEYSTORE_PASSWORD "$STORE_PASS"
+          # The alias is not a secret. Hiding it would turn every "aaps" in the log and in the
+          # summary into ***, the download link included.
+          printf 'KEY_ALIAS<<%s\n%s\n%s\n' "$DELIM" "$ALIAS" "$DELIM" >> "$GITHUB_ENV"
+          emit KEY_PASSWORD "$KEY_PASS"
+          echo "The signing key is ready."
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        env:
+          APP: ${{ inputs.app }}
+          WEAR: ${{ inputs.wear }}
+        run: |
+          set -euo pipefail
+          case "$APP" in
+            aaps)        FLAVOR=full ;;
+            aapsclient)  FLAVOR=aapsclient ;;
+            aapsclient2) FLAVOR=aapsclient2 ;;
+            pumpcontrol) FLAVOR=pumpcontrol ;;
+            *) echo "::error::Unknown app: $APP"; exit 1 ;;
+          esac
+          VARIANT="$(echo "${FLAVOR:0:1}" | tr '[:lower:]' '[:upper:]')${FLAVOR:1}Release"
+          TASKS=":app:assemble${VARIANT}"
+          if [ "$WEAR" = "true" ]; then TASKS="$TASKS :wear:assemble${VARIANT}"; fi
+          echo "FLAVOR=$FLAVOR" >> "$GITHUB_ENV"
+          chmod +x gradlew
+          ./gradlew $TASKS -PnoLeakCanary \
+            -Dorg.gradle.jvmargs="-Xmx8g -XX:+UseParallelGC -Xss4m" \
+            -Dkotlin.daemon.jvm.options="-Xmx2g" \
+            -Dkotlin.compiler.execution.strategy="in-process" \
+            -Dorg.gradle.workers.max=8 \
+            -Dorg.gradle.caching=true \
+            -Pandroid.injected.signing.store.file="$KEYSTORE_FILE" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+
+      - name: Put the APK into Releases
+        env:
+          APP: ${{ inputs.app }}
+          WEAR: ${{ inputs.wear }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep 'const val appVersion' buildSrc/src/main/kotlin/Versions.kt | awk -F '"' '{print $2}')
+          STAMP=$(date -u +%y%m%d)
+          mkdir -p out
+          cp app/build/outputs/apk/"$FLAVOR"/release/*.apk "out/${APP}-${VERSION}-apex-${STAMP}.apk"
+          if [ "$WEAR" = "true" ]; then
+            cp wear/build/outputs/apk/"$FLAVOR"/release/*.apk "out/wear-${APP}-${VERSION}-apex-${STAMP}.apk"
+          fi
+          rm -f "$KEYSTORE_FILE"
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" out/*.apk \
+            --target "$GITHUB_SHA" \
+            --title "${APP} ${VERSION}, build ${GITHUB_RUN_NUMBER}" \
+            --notes "Built from commit ${GITHUB_SHA} of ${GITHUB_REPOSITORY}. Open this page on the phone and tap the APK file to download it."
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          {
+            echo "## The APK is ready"
+            echo
+            echo "Download it here: $URL"
+          } >> "$GITHUB_STEP_SUMMARY"
