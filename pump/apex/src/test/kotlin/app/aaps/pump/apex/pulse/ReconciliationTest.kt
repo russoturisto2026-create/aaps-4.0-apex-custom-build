@@ -78,7 +78,7 @@ class ReconciliationTest {
     }
 
     private fun settledGives(settled: BolusReconciliation.Settled?) =
-        whenever(journal.settle(eq(serial), any(), anyOrNull(), any(), any(), any(), any())).thenReturn(settled)
+        whenever(journal.settle(eq(serial), any(), anyOrNull(), any(), any(), any(), any(), any())).thenReturn(settled)
 
     /** The bolus field of the day kept, steps; null when no day is kept. */
     private fun keptRaw(): Int? = store.snapshot(serial, SnapshotKind.DAILY)?.frames?.firstOrNull()
@@ -148,7 +148,7 @@ class ReconciliationTest {
         clearInvocations(journal, keeper)
 
         assertFalse(reconciliation.run(serial, picture(1_000L, null), offsetMs = 0L).succeeded)
-        verify(journal, never()).settle(any(), any(), any(), any(), any(), any(), any())
+        verify(journal, never()).settle(any(), any(), any(), any(), any(), any(), any(), any())
         verify(keeper, never()).onHeartbeat(any(), any())
         assertEquals(200, keptRaw())
     }

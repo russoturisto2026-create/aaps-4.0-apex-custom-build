@@ -6,18 +6,19 @@ import app.aaps.pump.apex.basal.BasalPeriodKeeper
 import app.aaps.pump.apex.basal.TbrFacts
 import app.aaps.pump.apex.basal.TbrFactsReader
 import app.aaps.pump.apex.basal.TbrGate
+import app.aaps.pump.apex.basal.TbrReconciliation
 import app.aaps.pump.apex.bolus.BolusCells
 import app.aaps.pump.apex.bolus.BolusGate
-import app.aaps.pump.apex.store.ApexStore
-import app.aaps.pump.apex.basal.TbrReconciliation
 import app.aaps.pump.apex.manager.ApexManager
 import app.aaps.pump.apex.protocol.ApexBolusRecord
 import app.aaps.pump.apex.protocol.ApexDailyRecord
-import app.aaps.pump.apex.statistics.Delivered
-import app.aaps.pump.apex.statistics.StatisticsDays
 import app.aaps.pump.apex.protocol.ApexJournalAnswer
 import app.aaps.pump.apex.protocol.ApexRead
 import app.aaps.pump.apex.state.ApexPumpState
+import app.aaps.pump.apex.statistics.ClosedDayFallback
+import app.aaps.pump.apex.statistics.Delivered
+import app.aaps.pump.apex.statistics.StatisticsDays
+import app.aaps.pump.apex.store.ApexStore
 import app.aaps.pump.apex.trace.ApexTrace
 import app.aaps.pump.apex.trace.ApexTraceCat
 import dev.zacsweers.metro.AppScope
@@ -65,6 +66,10 @@ class PictureReader(
      */
     fun read(heartbeatAtMs: Long, serial: String, status: ApexPumpState.StatusCard, readAll: ReadAll? = null): PumpPicture? {
         val part = readBasalPart(heartbeatAtMs, serial, status, readAll) ?: return null
+        part.closedDayWhole?.let { whole ->
+            val gate = BolusGate.Decision(true, "closed-day firmware: the whole bolus journal is read for today")
+            return part.picture(whole, gate, start = readAll == ReadAll.START, wholeBolusJournal = true)
+        }
         val bolusGate = when {
             serial.isEmpty()   -> BolusGate.Decision(true, "no pump known yet")
             readAll != null    -> BolusGate.Decision(true, readAll.reason)
@@ -82,14 +87,39 @@ class PictureReader(
         return part.picture(boluses, bolusGate, start = readAll == ReadAll.START)
     }
 
+    /**
+     * Firmware 6.27 sends only completed days in the daily read. Build the current day from the Status
+     * V1 counter and the whole bolus journal before the daily gates run. Closed days stay as the pump
+     * sent them. This read asks every bolus record on each pass in this mode.
+     */
+    private fun adaptClosedDay(
+        rawDays: JournalRead<ApexDailyRecord>, pumpClockSeconds: Long, counterUnits: Double, serial: String
+    ): Pair<JournalRead<ApexBolusRecord>, JournalRead<ApexDailyRecord>>? {
+        val whole = readBolusJournal("whole bolus journal for the closed-day firmware", manager::readWholeBolusHistory, serial) ?: return null
+        val todayKey = ClosedDayFallback.todayKey(pumpClockSeconds = pumpClockSeconds)
+        val bolusToday = ClosedDayFallback.bolusOnDay(whole.answer.entries.map { it.record }, todayKey)
+        val synthetic = ClosedDayFallback.today(counterUnits = counterUnits, bolusTodayUnits = bolusToday, dayClockSeconds = todayKey)
+        val days = JournalRead(
+            ApexJournalAnswer(listOf(ClosedDayFallback.read(synthetic)) + rawDays.answer.entries, rawDays.answer.recordCount + 1),
+            rawDays.repeatedBroken
+        )
+        aapsLogger.info(
+            LTag.PUMP,
+            "Apex: closed-day firmware 6.27: today ${todayKey}, counter ${synthetic.totalUnits} U, bolus ${synthetic.bolusUnits} U, basal ${synthetic.basalUnits} U from the whole journal ${whole.answer.recordCount} records"
+        )
+        trace.event(ApexTraceCat.STATE, "closed_day_firmware", "day" to todayKey, "total" to synthetic.totalUnits, "bolus" to synthetic.bolusUnits, "basal" to synthetic.basalUnits)
+        return whole to days
+    }
+
     /** The objects of the picture before the bolus journal: everything but the bolus part. */
     private class BasalPart(
         val heartbeatAtMs: Long, val status: ApexPumpState.StatusCard,
-        val days: JournalRead<ApexDailyRecord>, val tbr: TbrFacts?, val tbrGate: TbrGate.Decision
+        val days: JournalRead<ApexDailyRecord>, val tbr: TbrFacts?, val tbrGate: TbrGate.Decision,
+        val closedDayWhole: JournalRead<ApexBolusRecord>? = null
     ) {
 
-        fun picture(boluses: JournalRead<ApexBolusRecord>?, bolusGate: BolusGate.Decision, start: Boolean) =
-            PumpPicture(heartbeatAtMs, status, boluses, bolusGate, days, tbr, tbrGate, System.currentTimeMillis(), start)
+        fun picture(boluses: JournalRead<ApexBolusRecord>?, bolusGate: BolusGate.Decision, start: Boolean, wholeBolusJournal: Boolean = false) =
+            PumpPicture(heartbeatAtMs, status, boluses, bolusGate, days, tbr, tbrGate, System.currentTimeMillis(), start, wholeBolusJournal)
     }
 
     /** How today's day of [days] moved since the day kept, see `TbrGate`. */
@@ -97,11 +127,20 @@ class PictureReader(
         days.answer.entries.firstOrNull()?.record?.let { StatisticsDays(store, serial).movedSinceKept(it, atMs) }
 
     private fun readBasalPart(heartbeatAtMs: Long, serial: String, status: ApexPumpState.StatusCard, readAll: ReadAll?): BasalPart? {
-        val days = readJournal("daily statistics", manager::readDailyStats, daysBroken(serial, readAll)) ?: return null
+        val rawDays = readJournal("daily statistics", manager::readDailyStats, daysBroken(serial, readAll)) ?: return null
         // A pump whose version is not known yet is not asked: the battery comes from Status V1 then.
         val hasStatusV2 = pumpState.version?.hasStatusV2 == true
         // Status V2 goes to the pump state as it is read; the picture does not hold it.
         if (hasStatusV2 && (pumpState.statusV2 == null || HeartbeatGrid.onHalfHour(HeartbeatGrid.minuteOf(heartbeatAtMs)))) manager.readStatusV2() ?: return silent("Status V2")
+
+        // The daily gates must see the same day the reconciliation will see.
+        var days = rawDays
+        var closedDayWhole: JournalRead<ApexBolusRecord>? = null
+        if (serial.isNotEmpty() && ClosedDayFallback.closedDaysOnly(rawDays.answer.entries.map { it.record }, status.status.clockSeconds)) {
+            val adapted = adaptClosedDay(rawDays, status.status.clockSeconds, status.status.deliveredTodayUnits, serial) ?: return null
+            closedDayWhole = adapted.first
+            days = adapted.second
+        }
 
         val tbrGate = when {
             serial.isEmpty()   -> TbrGate.Decision(false, "no pump known yet")
@@ -113,7 +152,7 @@ class PictureReader(
         aapsLogger.info(LTag.PUMP, "Apex: last finished temporary basal ${if (tbrGate.read) "read" else "not read"}, ${tbrGate.reason}")
         trace.event(ApexTraceCat.STATE, "tbr_gate", "read" to tbrGate.read, "reason" to tbrGate.reason)
         val tbr = if (tbrGate.read) tbrReader.read() ?: return null else null
-        return BasalPart(heartbeatAtMs, status, days, tbr, tbrGate)
+        return BasalPart(heartbeatAtMs, status, days, tbr, tbrGate, closedDayWhole)
     }
 
     /** The hints of a flicker in a statistics answer, held against the copy of [serial]; the closed days too at the start, see [BrokenRecord.brokenDay]. */

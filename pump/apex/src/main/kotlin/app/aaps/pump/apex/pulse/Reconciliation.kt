@@ -101,7 +101,7 @@ class Reconciliation(
         markGrowth(serial, picture)
         if (picture.start) dropClockLogAhead(serial)
         val checked = picture.boluses?.let {
-            bolusReconciliation.settle(serial, it.answer, picture.days.answer, offsetMs, picture.readAtMs, comparedAtMs = picture.heartbeatAtMs, allDays = picture.start)
+            bolusReconciliation.settle(serial, it.answer, picture.days.answer, offsetMs, picture.readAtMs, comparedAtMs = picture.heartbeatAtMs, allDays = picture.start, wholeJournal = picture.wholeBolusJournal)
         }
         // Taken before the settling below keeps the status read now: the suspension row holds the two against each other.
         val before = TbrReconciliation.lastOf(store, serial)?.let { it.status to it.atMs }

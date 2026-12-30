@@ -129,6 +129,21 @@ class BolusCells(private val store: ApexStore, private val serial: String) {
     }
 
     /**
+     * Drop a journal picture that cannot be compared with a kept day, but keep the open boluses of ours:
+     * each stays as an action without a record, to be paired by the whole journal read at this start.
+     * The record counter is kept, so the new records take their numbers above the old ones. The read
+     * mark and the first-record key are cleared: the next whole journal starts without a copy to lay over.
+     */
+    fun forgetRecordsKeepingOpenActions() {
+        val cells = store.cells(serial)
+        val open = cells.filter { it.open && it.action != null }
+        store.dropCells(serial, cells.map { it.id })
+        store.putState(serial, FROM_KEY, null)
+        store.putState(serial, READ_AT_KEY, null)
+        open.forEach { store.putCell(serial, BolusCell(action = it.action, inAaps = it.inAaps)) }
+    }
+
+    /**
      * The reconciliation filled the cells: each [Filled] goes to its cell. A record that is the record of
      * our bolus moves into our bolus's cell, and its own cell goes.
      */

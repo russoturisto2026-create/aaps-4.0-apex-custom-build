@@ -4,9 +4,9 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 @Suppress("ConstPropertyName")
 object Versions {
 
-    // On change edit aaps-ci.yml
-    const val appVersion = "4.0.1"
-    const val versionCode = 1500
+    // Local test build: base AndroidAPS 4.0.1 plus Apex v4 firmware-6.27 fixes.
+    const val appVersion = "4.0.1-fw627.10"
+    const val versionCode = 2010
 
     const val compileSdk = 37
     // Compose 1.13 needs 37.1 or later. Set through `compileSdk { release(..) { minorApiLevel } }`,
