@@ -46,7 +46,7 @@ class JournalBench {
     private val whole = ArrayDeque<ApexJournalAnswer<ApexBolusRecord>>()
 
     /** The pump holds a full journal, of which the answers show the newest records, see [past]. */
-    private var full = false
+    var full = false
 
     /** How many times the whole journal was asked for. */
     var wholeReads = 0
@@ -150,9 +150,9 @@ class JournalBench {
     }
 
     /** [answer] settled with the daily statistics [days] read after it at [nowMs]. */
-    fun settleWith(answer: List<BolusCells.Answered>, days: ApexJournalAnswer<ApexDailyRecord>, nowMs: Long, allDays: Boolean = false): Boolean {
+    fun settleWith(answer: List<BolusCells.Answered>, days: ApexJournalAnswer<ApexDailyRecord>, nowMs: Long, allDays: Boolean = false, wholeJournal: Boolean = false): Boolean {
         lastAnswer = answerOf(answer)
-        journal.settle(serial, answerOf(answer), days, offsetMs = 0L, nowMs = nowMs, allDays = allDays)?.also { written += it.told } ?: return false
+        journal.settle(serial, answerOf(answer), days, offsetMs = 0L, nowMs = nowMs, allDays = allDays, wholeJournal = wholeJournal)?.also { written += it.told } ?: return false
         StatisticsDays(store, serial).keepReconciled(days, nowMs)
         return true
     }

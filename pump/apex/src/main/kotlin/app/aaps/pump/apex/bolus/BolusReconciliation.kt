@@ -94,18 +94,19 @@ class BolusReconciliation(
      */
     fun settle(
         serial: String, answer: ApexJournalAnswer<ApexBolusRecord>, days: ApexJournalAnswer<ApexDailyRecord>, offsetMs: Long, nowMs: Long,
-        comparedAtMs: Long = nowMs, allDays: Boolean = false
+        comparedAtMs: Long = nowMs, allDays: Boolean = false, wholeJournal: Boolean = false
     ): Settled? {
         if (answer.entries.isEmpty() && !answer.empty) {
             aapsLogger.warn(LTag.PUMP, "Apex: the bolus answer has no record it could read, taken as silence: nothing is settled")
             return null
         }
         // The rows go to AAPS inside the transaction: cut short, the next answer writes them again over themselves.
-        return store.transaction { settleRows(serial, answer, days, offsetMs, nowMs, comparedAtMs, allDays) }
+        return store.transaction { settleRows(serial, answer, days, offsetMs, nowMs, comparedAtMs, allDays, wholeJournal) }
     }
 
     private fun settleRows(
-        serial: String, answer: ApexJournalAnswer<ApexBolusRecord>, days: ApexJournalAnswer<ApexDailyRecord>, offsetMs: Long, nowMs: Long, comparedAtMs: Long, allDays: Boolean
+        serial: String, answer: ApexJournalAnswer<ApexBolusRecord>, days: ApexJournalAnswer<ApexDailyRecord>, offsetMs: Long, nowMs: Long, comparedAtMs: Long, allDays: Boolean,
+        wholeJournalAlreadyRead: Boolean = false
     ): Settled? {
         val journal = BolusCells(store, serial)
         val account = BolusAccount(store, serial)
@@ -124,10 +125,19 @@ class BolusReconciliation(
             // Anything lays over the empty journal of a new pump: records the statistics did not move by may be old ones.
             return first(laying)
         }
-        // Our bolus is held against the statistics: with none read, nothing is laid and the next heartbeat tries.
+        // Our bolus is held against the statistics. An earlier run can leave it open without the day it was
+        // held against, and waiting for that day was a deadlock: the failed start never kept one. Read the
+        // whole journal first; if it has records, drop the stale cells and start a whole journal again.
         if (anyMove == null && account.openActions().isNotEmpty()) {
-            aapsLogger.warn(LTag.PUMP, "Apex: a bolus of ours waits and no statistics came to hold it against: nothing is settled, the next heartbeat tries")
-            return null
+            // Do not trust one empty answer: upstream repeats a silent-looking read. A closed-day answer
+            // already read whole is reused when it has records; an empty one is read again by the same rule.
+            val whole = if (wholeJournalAlreadyRead && !laying.empty) laying else table.readUntilLaid(serial) { !it.empty } ?: return null
+            if (whole.empty) return failure.settle(serial, journal, whole, days, offsetMs, nowMs, comparedAtMs)
+            val open = account.openActions().size
+            aapsLogger.warn(LTag.PUMP, "Apex: an open bolus has no kept day to compare it with: old journal records are dropped after a nonempty whole answer")
+            trace.event(ApexTraceCat.STATE, "bolus_open_action_journal_reset", "open" to open, "records" to whole.recordCount)
+            journal.forgetRecordsKeepingOpenActions()
+            return first(whole)
         }
         val added = journal.take(BolusCells.boluses(laying), laying.recordCount, offsetMs, nowMs) ?: return null
         failure.over(serial)

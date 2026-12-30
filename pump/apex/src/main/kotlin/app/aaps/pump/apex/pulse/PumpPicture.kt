@@ -36,7 +36,9 @@ class PumpPicture(
     /** Phone clock when the last answer came, milliseconds. */
     val readAtMs: Long,
     /** The first reconciliation since AAPS started: the closed days of the statistics are checked and kept too, see `StatisticsDays.keep`. */
-    val start: Boolean = false
+    val start: Boolean = false,
+    /** [boluses] is the whole pump journal, already read before the daily gates for the closed-day firmware. */
+    val wholeBolusJournal: Boolean = false
 ) {
 
     /** What the pump had delivered up to this heartbeat: its daily statistics. */
